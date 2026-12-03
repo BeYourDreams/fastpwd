@@ -1,3 +1,3 @@
-module xiaoke-input
+module fastpwd
 
 go 1.21

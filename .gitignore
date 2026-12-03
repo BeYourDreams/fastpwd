@@ -1,6 +1,15 @@
 *.exe
-窗口位置.INI
+*.exe.new
+*.exe.bak*
+settings.json
 复制粘贴账号.txt
 nul
 _extract.py
 _strings.txt
+_icon512.png
+_edgeshot/
+_ui_test*.ps1
+_t*.ps1
+_chk*.ps1
+app.ico
+*.exe~

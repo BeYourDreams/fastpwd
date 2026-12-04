@@ -20,7 +20,7 @@ jobs:
       - name: build
         shell: pwsh
         env:
-          VERSION: ${{{{ github.ref_name }}
+          VERSION: ${{ github.ref_name }}
         run: go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$env:VERSION" -o 快速密码输入.exe .
       - name: icon
         shell: pwsh

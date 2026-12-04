@@ -3,6 +3,7 @@
 *.exe.bak*
 settings.json
 复制粘贴账号.txt
+复制粘贴账号.json
 nul
 _extract.py
 _strings.txt

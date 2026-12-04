@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -57,6 +58,10 @@ var (
 	pGlobalUnlock        = kernel32.NewProc("GlobalUnlock")
 	pRtlMoveMemory       = kernel32.NewProc("RtlMoveMemory")
 	pGetStockObject      = gdi32.NewProc("GetStockObject")
+	pEnableWindow        = user32.NewProc("EnableWindow")
+	pIsDialogMessageW    = user32.NewProc("IsDialogMessageW")
+	pSetFocus            = user32.NewProc("SetFocus")
+	pIsWindow            = user32.NewProc("IsWindow")
 )
 
 const (
@@ -88,20 +93,12 @@ const (
 	SW_RESTORE  = 9
 	HK_SHOW     = 1
 	HK_F1       = 2
-	HK_F4       = 5
 
-	CB_ADDSTRING     = 0x0143
-	CB_GETCURSEL     = 0x0147
-	CB_GETLBTEXT     = 0x0148
-	CB_SETCURSEL     = 0x014E
-	CBS_DROPDOWNLIST = 0x0003
-	WM_GETTEXT       = 0x000D
-	VK_CONTROL       = 0x11
-	VK_MENU          = 0x12
-	VK_SHIFT         = 0x10
-	VK_RETURN        = 0x0D
-	VK_F1            = 0x70
-	VK_V             = 0x56
+	WM_GETTEXT = 0x000D
+	VK_MENU    = 0x12
+	VK_SHIFT   = 0x10
+	VK_RETURN  = 0x0D
+	VK_F1      = 0x70
 
 	INPUT_KEYBOARD    = 1
 	KEYEVENTF_KEYUP   = 0x0002
@@ -116,8 +113,21 @@ const (
 	LB_GETCOUNT     = 0x018B
 	LB_DELETESTRING = 0x0182
 
-	BN_CLICKED   = 0
-	EN_KILLFOCUS = 0x0200
+	BN_CLICKED = 0
+
+	ES_READONLY = 0x0800
+
+	WS_CAPTION       = 0x00C00000
+	WS_SYSMENU       = 0x00080000
+	BS_DEFPUSHBUTTON = 0x0001
+
+	IDOK     = 1
+	IDCANCEL = 2
+
+	idDlgText = 201
+	idDlgNote = 202
+	idDlgF1   = 203
+	idDlgF2   = 204
 
 	IDC_ARROW        = 32512
 	COLOR_WINDOW     = 5
@@ -154,38 +164,55 @@ type MSG struct {
 type RECT struct{ Left, Top, Right, Bottom int32 }
 
 var (
-	hwndMain                              syscall.Handle
-	hwndList, hwndEdit, hwndNote          syscall.Handle
-	hwndNoteLabel, hwndStatus, hwndUpdate syscall.Handle
-	hwndPrev, hwndNext, hwndCopy          syscall.Handle
-	hwndShow, hwndSep                     syscall.Handle
-	hwndSpeed                             syscall.Handle
-	hwndCfgLabel, hwndShowLabel           syscall.Handle
-	hwndSpeedLabel, hwndSepLabel          syscall.Handle
-	hwndFLabel                            [nOut]syscall.Handle
-	hwndF                                 [nOut]syscall.Handle
-	hwndHint                              syscall.Handle
-	entries                               []entry
-	dataFile, settingsFile                string
-	dataStamp                             string
-	applying                              bool // 程序自己改文本框时抑制回写
+	hwndMain                     syscall.Handle
+	hwndList                     syscall.Handle
+	hwndStatus, hwndUpdate       syscall.Handle
+	hwndPrev, hwndNext, hwndCopy syscall.Handle
+	hwndAdd, hwndMod, hwndDel    syscall.Handle
+	hwndShow, hwndSep            syscall.Handle
+	hwndSpeed                    syscall.Handle
+	hwndCfgLabel, hwndShowLabel  syscall.Handle
+	hwndSpeedLabel, hwndSepLabel syscall.Handle
+	hwndFLabel                   [nOut]syscall.Handle
+	hwndF                        [nOut]syscall.Handle
+	hwndHint                     syscall.Handle
+	entries                      []entry
+	dataFile, legacyFile         string
+	settingsFile                 string
+	dataStamp                    string
+	applying                     bool // 程序自己改控件时抑制通知
+	hInst                        uintptr
+	uiFont                       syscall.Handle
+	hwndDlg                      syscall.Handle // 当前弹窗，0=没开
+	hwndDlgText, hwndDlgNote     syscall.Handle
+	hwndDlgF1, hwndDlgF2         syscall.Handle
+	dlgOK, confirmOK             bool
+	dlgMode                      int // 0=条目编辑 1=删除确认
+	dlgText, dlgNote             string
+	dlgF1, dlgF2                 string
 )
 
-// 一行 = 主内容 + sep + 备注；没有 sep 就整行是主内容。
-type entry struct{ text, note string }
+// 一条 = 正文 + 备注；json 落盘（复制粘贴账号.json）
+type entry struct {
+	Text string `json:"text"`
+	Note string `json:"note"`
+	F1   string `json:"f1"`
+	F2   string `json:"f2"`
+}
 
 func splitEntry(raw, sep string) entry {
 	if i := strings.LastIndex(raw, sep); i >= 0 {
-		return entry{text: raw[:i], note: raw[i+len(sep):]}
+		return entry{Text: raw[:i], Note: raw[i+len(sep):]}
 	}
-	return entry{text: raw}
+	return entry{Text: raw}
 }
 
-func (e entry) raw(sep string) string {
-	if e.note == "" {
-		return e.text
+// 列表行显示格式：正文----备注（分隔符固定，不可改）
+func (e entry) raw() string {
+	if e.Note == "" {
+		return e.Text
 	}
-	return e.text + sep + e.note
+	return e.Text + "----" + e.Note
 }
 
 const (
@@ -193,15 +220,15 @@ const (
 	idPrev  = 102
 	idNext  = 103
 	idCopy  = 104
-	idEdit  = 105
+	idAdd   = 105
+	idMod   = 106
+	idDel   = 107
 	idShow  = 110
 	idF1    = 111
-	idSep   = 121
 	idSpeed = 122
-	idNote  = 123
 	idUpd   = 124
-	nF      = 4 // F1..F4 全局热键
-	nOut    = 2 // 其中 F1/F2 需要文本框，F3/F4 只是动作
+	nF      = 2 // F1..F2 全局热键
+	nOut    = 2 // F1/F2 两个输出框
 )
 
 var nlSpace = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
@@ -299,9 +326,8 @@ func isUTF8(b []byte) bool {
 	return true
 }
 
-func readTextFile(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
+func readTextFile(b []byte) string {
+	if len(b) == 0 {
 		return ""
 	}
 	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
@@ -313,17 +339,52 @@ func readTextFile(path string) string {
 	return mbToWide(b, CP_ACP)
 }
 
+// 数据在 复制粘贴账号.json：[{"text":"...","note":"...","f1":"...","f2":"..."}]
 func loadEntries() {
 	entries = nil
-	text := readTextFile(dataFile)
+	b, err := os.ReadFile(dataFile)
+	if err != nil {
+		migrateLegacy() // 老版 txt 一次性迁成 json
+		return
+	}
+	var list []entry
+	if json.Unmarshal(b, &list) == nil {
+		entries = list
+	}
+}
+
+// 旧版每行「正文----备注」的 txt → json；迁移后旧 txt 原样保留
+func migrateLegacy() {
+	b, err := os.ReadFile(legacyFile)
+	if err != nil || len(b) == 0 {
+		return
+	}
+	text := readTextFile(b)
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	for _, line := range strings.Split(text, "\n") {
 		line = strings.TrimRight(line, " \t")
 		if line != "" {
-			entries = append(entries, splitEntry(line, sepText()))
+			entries = append(entries, splitEntry(line, "----"))
 		}
 	}
+	if len(entries) > 0 {
+		saveEntries()
+	}
+}
+
+func saveEntries() {
+	b, err := json.MarshalIndent(entries, "", "  ")
+	if err != nil {
+		status("序列化失败：" + err.Error())
+		return
+	}
+	if err := os.WriteFile(dataFile, b, 0644); err != nil {
+		status("写入失败：" + err.Error())
+		return
+	}
+	dataStamp = fileStamp(dataFile) // 别让自己的写入触发定时器重载
+	status("已保存 " + strconv.Itoa(len(entries)) + " 条 → " + filepath.Base(dataFile) + " " + time.Now().Format("15:04:05"))
 }
 
 func lbCount() int {
@@ -346,63 +407,30 @@ func status(s string) {
 	}
 }
 
-func sepText() string {
-	if hwndSep != 0 {
-		if s := getText(hwndSep); s != "" {
-			return s
-		}
-	}
-	return "----"
-}
-
 func showCurrent() {
 	applying = true
 	defer func() { applying = false }()
 	i := lbCurSel()
 	if i < 0 || i >= len(entries) {
-		setText(hwndEdit, fmt.Sprintf("没有条目：把账号密码逐行写进 %s（保存后自动刷新）", filepath.Base(dataFile)))
-		setText(hwndNote, "")
+		status("没有条目：点「新增」添加一条")
+		setText(hwndF[0], "")
+		setText(hwndF[1], "")
 		return
 	}
-	setText(hwndEdit, entries[i].text)
-	setText(hwndNote, entries[i].note)
+	setText(hwndF[0], entries[i].F1)
+	setText(hwndF[1], entries[i].F2)
 }
 
-// 输入框改动写回 txt（整文件重写，UTF-8 BOM + CRLF）。
-// ponytail: 由 WM_TIMER 轮询调用而不是挂 EN_CHANGE——UIA/输入法等路径改文本不一定发通知，实测漏；400ms 内一定落盘。
-func commitEdit() {
-	if applying {
-		return
-	}
-	i := lbCurSel()
-	if i < 0 || i >= len(entries) {
-		return
-	}
-	e := entry{text: nlSpace.Replace(strings.TrimSpace(getText(hwndEdit))), note: strings.TrimSpace(nlSpace.Replace(getText(hwndNote)))}
-	if e == entries[i] {
-		return
-	}
-	entries[i] = e
-	var b strings.Builder
-	b.WriteString("\ufeff")
-	sp := sepText()
-	for _, en := range entries {
-		b.WriteString(en.raw(sp))
-		b.WriteString("\r\n")
-	}
-	if err := os.WriteFile(dataFile, []byte(b.String()), 0644); err != nil {
-		status("写入失败：" + err.Error())
-		return
-	}
-	dataStamp = fileStamp(dataFile) // 别让自己的写入触发定时器重载
-
-	// 列表里这一行跟着改；applying 挡住 LB_DELETESTRING 触发的 LBN_SELCHANGE，否则打字时光标会被 showCurrent 挪走
+// 列表第 i 行跟着改；applying 挡住 LB_DELETESTRING 触发的 LBN_SELCHANGE，否则打字时光标会被 showCurrent 挪走
+func updateRow(i int) {
 	applying = true
+	cur := lbCurSel()
 	pSendMessageW.Call(uintptr(hwndList), LB_DELETESTRING, uintptr(i), 0)
-	pSendMessageW.Call(uintptr(hwndList), LB_INSERTSTRING, uintptr(i), uintptr(unsafe.Pointer(wstr(e.raw(sp)))))
-	pSendMessageW.Call(uintptr(hwndList), LB_SETCURSEL, uintptr(i), 0)
+	pSendMessageW.Call(uintptr(hwndList), LB_INSERTSTRING, uintptr(i), uintptr(unsafe.Pointer(wstr(entries[i].raw()))))
+	if cur == i { // 只在改的就是当前行时才回设选区，别把用户已切到的新条目拽回来
+		pSendMessageW.Call(uintptr(hwndList), LB_SETCURSEL, uintptr(i), 0)
+	}
 	applying = false
-	status("已回写 " + filepath.Base(dataFile) + " " + time.Now().Format("15:04:05"))
 }
 
 // 列表和 entries 同步（数据文件被外部改动时调用）
@@ -413,7 +441,7 @@ func refreshList() {
 		pSendMessageW.Call(uintptr(hwndList), LB_DELETESTRING, uintptr(i), 0)
 	}
 	for _, e := range entries {
-		pSendMessageW.Call(uintptr(hwndList), LB_ADDSTRING, 0, uintptr(unsafe.Pointer(wstr(e.raw(sepText())))))
+		pSendMessageW.Call(uintptr(hwndList), LB_ADDSTRING, 0, uintptr(unsafe.Pointer(wstr(e.raw()))))
 	}
 	if sel >= len(entries) {
 		sel = len(entries) - 1
@@ -482,26 +510,17 @@ func copyToClipboard(s string) bool {
 }
 
 type settings struct {
-	X     int      `json:"x"`
-	Y     int      `json:"y"`
-	W     int      `json:"w"`
-	H     int      `json:"h"`
-	Show  string   `json:"show"`
-	Out   []string `json:"f"`
-	Speed int      `json:"speed"`
-	Sep   string   `json:"sep"`
+	X     int    `json:"x"`
+	Y     int    `json:"y"`
+	W     int    `json:"w"`
+	H     int    `json:"h"`
+	Show  string `json:"show"`
+	Speed int    `json:"speed"`
+	Sel   int    `json:"sel"`
 }
 
 func defaultSettings() settings {
-	return settings{W: 640, H: 450, Show: "Ctrl+Alt+P", Speed: 10, Sep: "----"}
-}
-
-// f 按 F1..F4 用，老配置多出来的尾部丢掉、缺的补空
-func padOut(s []string) []string {
-	for len(s) < nOut {
-		s = append(s, "")
-	}
-	return s[:nOut]
+	return settings{W: 640, H: 450, Show: "Ctrl+Alt+P", Speed: 10}
 }
 
 func (s *settings) normalize() {
@@ -511,10 +530,6 @@ func (s *settings) normalize() {
 	if s.Speed <= 0 {
 		s.Speed = 10
 	}
-	if s.Sep == "" {
-		s.Sep = "----"
-	}
-	s.Out = padOut(s.Out)
 	if s.W < 560 {
 		s.W = 640
 	}
@@ -536,10 +551,8 @@ func saveSettings() {
 	s := loadSettings()
 	s.X, s.Y, s.W, s.H = windowRect()
 	s.Show = getText(hwndShow)
-	for i, h := range hwndF {
-		s.Out[i] = getText(h)
-	}
-	s.Speed, s.Sep = selectedSpeed(), getText(hwndSep)
+	s.Speed = selectedSpeed()
+	s.Sel = lbCurSel()
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return
@@ -563,15 +576,10 @@ func getText(h syscall.Handle) string {
 }
 
 func selectedSpeed() int {
-	ir, _, _ := pSendMessageW.Call(uintptr(hwndSpeed), CB_GETCURSEL, 0, 0)
-	i := int(ir)
-	buf := make([]uint16, 16)
-	pSendMessageW.Call(uintptr(hwndSpeed), CB_GETLBTEXT, uintptr(i), uintptr(unsafe.Pointer(&buf[0])))
-	n, err := strconv.Atoi(syscall.UTF16ToString(buf))
-	if err != nil || n <= 0 {
-		return 10
+	if n, err := strconv.Atoi(strings.TrimSpace(getText(hwndSpeed))); err == nil && n > 0 {
+		return n
 	}
-	return n
+	return 10
 }
 
 func parseHotkey(s string) (uint32, uint32) {
@@ -640,21 +648,6 @@ func sendInput(kb keybdInput) {
 	pSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
 }
 
-func keyEvent(vk uint16, down bool) {
-	f := uint32(0)
-	if !down {
-		f = KEYEVENTF_KEYUP
-	}
-	sendInput(keybdInput{wVk: vk, dwFlags: f})
-}
-
-func pasteClipboard() {
-	keyEvent(VK_CONTROL, true)
-	keyEvent(VK_V, true)
-	keyEvent(VK_V, false)
-	keyEvent(VK_CONTROL, false)
-}
-
 // KEYEVENTF_UNICODE：不依赖键盘布局/IME，中英文都走同一条路径。
 func sendRune(r rune, down bool) {
 	f := uint32(KEYEVENTF_UNICODE)
@@ -664,19 +657,14 @@ func sendRune(r rune, down bool) {
 	sendInput(keybdInput{wScan: uint16(r), dwFlags: f})
 }
 
-// 输出到焦点窗口的同时，在上方的预览框里逐字回显，方便确认到底发了什么。
+// KEYEVENTF_UNICODE 逐字打进焦点窗口。
 func typeText(s string, delay time.Duration) {
-	var b strings.Builder
-	applying = true
-	defer func() { applying = false }()
-	setText(hwndEdit, "")
 	for _, r := range s {
 		sendRune(r, true)
 		sendRune(r, false)
-		b.WriteRune(r)
-		setText(hwndEdit, b.String())
 		time.Sleep(delay)
 	}
+	status("已输出 " + strconv.Itoa(utf8.RuneCountInString(s)) + " 字")
 }
 
 func fetchLatest() (tag, url string, err error) {
@@ -784,7 +772,7 @@ func checkUpdate(force bool) {
 	}
 	saveSettings()
 	// 热键要让给新进程，否则它 RegisterHotKey 会失败
-	for id := HK_SHOW; id <= HK_F4; id++ {
+	for id := HK_SHOW; id <= HK_F1+1; id++ {
 		pUnregisterHotKey.Call(uintptr(hwndMain), uintptr(id))
 	}
 	exe, _ := os.Executable()
@@ -800,8 +788,8 @@ func copySelected() {
 	if i < 0 || i >= len(entries) {
 		return
 	}
-	if copyToClipboard(entries[i].text) {
-		status("已复制 → " + entries[i].text)
+	if copyToClipboard(entries[i].Text) {
+		status("已复制 → " + entries[i].Text)
 	} else {
 		status("复制失败（剪贴板被占用）")
 	}
@@ -828,12 +816,10 @@ func layout() {
 	pMoveWindow.Call(uintptr(hwndPrev), uintptr(pad), uintptr(y), 84, 30, 1)
 	pMoveWindow.Call(uintptr(hwndNext), uintptr(pad+92), uintptr(y), 84, 30, 1)
 	pMoveWindow.Call(uintptr(hwndCopy), uintptr(pad+184), uintptr(y), 84, 30, 1)
+	pMoveWindow.Call(uintptr(hwndAdd), uintptr(pad+276), uintptr(y), 84, 30, 1)
+	pMoveWindow.Call(uintptr(hwndMod), uintptr(pad+368), uintptr(y), 84, 30, 1)
+	pMoveWindow.Call(uintptr(hwndDel), uintptr(pad+460), uintptr(y), 84, 30, 1)
 	y += 30 + pad
-	pMoveWindow.Call(uintptr(hwndEdit), uintptr(pad), uintptr(y), uintptr(cw-pad*2), 44, 1)
-	y += 44
-	pMoveWindow.Call(uintptr(hwndNoteLabel), uintptr(pad), uintptr(y), 68, 22, 1)
-	pMoveWindow.Call(uintptr(hwndNote), uintptr(pad+72), uintptr(y), uintptr(cw-pad*2-72), 22, 1)
-	y += 22
 	pMoveWindow.Call(uintptr(hwndStatus), uintptr(pad), uintptr(y), uintptr(cw-pad*2), 18, 1)
 	y += 18 + pad
 	pMoveWindow.Call(uintptr(hwndCfgLabel), uintptr(pad), uintptr(y), 100, 22, 1)
@@ -851,11 +837,6 @@ func layout() {
 	speedLabelX, speedX := pad+228, pad+332
 	pMoveWindow.Call(uintptr(hwndSpeedLabel), uintptr(speedLabelX), uintptr(y), 100, 22, 1)
 	pMoveWindow.Call(uintptr(hwndSpeed), uintptr(speedX), uintptr(y), 70, 22, 1)
-	sepLabelX, sepX := speedX+86, speedX+142
-	pMoveWindow.Call(uintptr(hwndSepLabel), uintptr(sepLabelX), uintptr(y), 48, 22, 1)
-	if w := cw - pad - sepX; w > 40 {
-		pMoveWindow.Call(uintptr(hwndSep), uintptr(sepX), uintptr(y), uintptr(w), 22, 1)
-	}
 }
 
 func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
@@ -884,14 +865,36 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			if notify == BN_CLICKED {
 				go checkUpdate(true)
 			}
-		case idEdit, idNote:
-			if notify == EN_KILLFOCUS {
-				commitEdit() // 失焦兜底一次，不用等下个定时器
+		case idAdd:
+			if notify == BN_CLICKED {
+				var e entry
+				if runDialog("新增条目", &e) {
+					entries = append(entries, e)
+					saveEntries()
+					refreshList()
+					selectIndex(len(entries) - 1)
+				}
 			}
-		case idSep:
-			if notify == EN_KILLFOCUS { // 换分隔符 → 重新拆分现有条目
-				loadEntries()
-				refreshList()
+		case idMod:
+			if notify == BN_CLICKED {
+				if i := lbCurSel(); i >= 0 && i < len(entries) {
+					e := entries[i]
+					if runDialog("修改条目", &e) {
+						entries[i] = e
+						saveEntries()
+						updateRow(i)
+						showCurrent() // F1/F2 跟着邻居刷新
+					}
+				}
+			}
+		case idDel:
+			if notify == BN_CLICKED {
+				if i := lbCurSel(); i >= 0 && i < len(entries) && runConfirm(entries[i].Text) {
+					entries = append(entries[:i], entries[i+1:]...)
+					saveEntries()
+					refreshList()
+					selectIndex(i) // 内部会夹到合法范围
+				}
 			}
 		}
 		return 0
@@ -901,8 +904,6 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 				dataStamp = st
 				loadEntries()
 				refreshList()
-			} else {
-				commitEdit() // 没外部改动时才考虑把输入框的回写下去
 			}
 		}
 		return 0
@@ -916,10 +917,6 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 			pSetForegroundWindow.Call(uintptr(hwnd))
 		case HK_F1, HK_F1 + 1:
 			typeText(getText(hwndF[wParam-HK_F1]), time.Duration(selectedSpeed())*time.Millisecond)
-		case HK_F1 + 2:
-			copySelected()
-		case HK_F1 + 3:
-			pasteClipboard()
 		}
 		return 0
 	case WM_CLOSE:
@@ -928,49 +925,215 @@ func wndProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case WM_DESTROY:
 		pKillTimer.Call(uintptr(hwnd), TIMER_RELOAD)
-		for id := HK_SHOW; id <= HK_F4; id++ {
+		for id := HK_SHOW; id <= HK_F1+1; id++ {
 			pUnregisterHotKey.Call(uintptr(hwnd), uintptr(id))
 		}
 		pPostQuitMessage.Call(0)
 		return 0
 	}
+	return defProc(hwnd, msg, wParam, lParam)
+}
+
+func defProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	r, _, _ := pDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
 	return r
 }
 
-func mkControl(class, title string, id uintptr, style uintptr, hInst uintptr, font syscall.Handle) syscall.Handle {
+// 弹窗：保存=IDOK(1)，取消=IDCANCEL(2)；IsDialogMessageW 提供 Tab/Enter/Esc
+func dlgProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case WM_COMMAND:
+		switch uint16(wParam & 0xffff) {
+		case IDOK:
+			if dlgMode == 1 {
+				confirmOK = true
+			} else {
+				dlgOK = true
+				dlgText = getText(hwndDlgText) // 窗口销毁前把内容取走
+				dlgNote = getText(hwndDlgNote)
+				dlgF1 = getText(hwndDlgF1)
+				dlgF2 = getText(hwndDlgF2)
+			}
+			pDestroyWindow.Call(uintptr(hwnd))
+		case IDCANCEL:
+			pDestroyWindow.Call(uintptr(hwnd))
+		}
+		return 0
+	case WM_CLOSE:
+		pDestroyWindow.Call(uintptr(hwnd))
+		return 0
+	case WM_DESTROY:
+		hwndDlg = 0
+		return 0
+	}
+	return defProc(hwnd, msg, wParam, lParam)
+}
+
+// e 一定非 nil：新增传空 entry，修改传当前条目；返回 true 表示点了保存且已写回 *e
+
+func runDialog(title string, e *entry) bool {
+	if hwndDlg != 0 { // 已开着就别再开
+		return false
+	}
+	dlgOK, dlgMode = false, 0
+	var rc RECT
+	pGetWindowRect.Call(uintptr(hwndMain), uintptr(unsafe.Pointer(&rc)))
+	dw, dh := 440, 230
+	h, _, _ := pCreateWindowExW.Call(0,
+		uintptr(unsafe.Pointer(wstr("XiaoKeQuickDlg"))), uintptr(unsafe.Pointer(wstr(title))),
+		WS_CAPTION|WS_SYSMENU,
+		uintptr(int(rc.Left)+((int(rc.Right)-int(rc.Left))-dw)/2), uintptr(int(rc.Top)+((int(rc.Bottom)-int(rc.Top))-dh)/2),
+		uintptr(dw), uintptr(dh), uintptr(hwndMain), 0, hInst, 0)
+	if h == 0 {
+		return false
+	}
+	hwndDlg = syscall.Handle(h)
+	l1 := mkLabel(hwndDlg, "正文", 210)
+	hDlgText, _, _ := pCreateWindowExW.Call(0x200,
+		uintptr(unsafe.Pointer(wstr("EDIT"))), 0,
+		WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_BORDER|ES_MULTILINE|ES_AUTOVSCROLL,
+		0, 0, 10, 10, h, idDlgText, hInst, 0)
+	hwndDlgText = syscall.Handle(hDlgText)
+	pSendMessageW.Call(hDlgText, WM_SETFONT, uintptr(uiFont), 1)
+	l2 := mkLabel(hwndDlg, "备注", 211)
+	hwndDlgNote = mkEdit(hwndDlg, idDlgNote, false)
+	l3 := mkLabel(hwndDlg, "F1", 212)
+	hwndDlgF1 = mkEdit(hwndDlg, idDlgF1, false)
+	l4 := mkLabel(hwndDlg, "F2", 213)
+	hwndDlgF2 = mkEdit(hwndDlg, idDlgF2, false)
+	bOK := mkBtn(hwndDlg, "保存", IDOK, true)
+	bCancel := mkBtn(hwndDlg, "取消", IDCANCEL, false)
+	pMoveWindow.Call(uintptr(l1), 10, 14, 40, 20, 1)
+	pMoveWindow.Call(uintptr(hDlgText), 60, 10, 364, 60, 1)
+	pMoveWindow.Call(uintptr(l2), 10, 84, 40, 20, 1)
+	pMoveWindow.Call(uintptr(hwndDlgNote), 60, 82, 364, 22, 1)
+	pMoveWindow.Call(uintptr(l3), 10, 116, 30, 20, 1)
+	pMoveWindow.Call(uintptr(hwndDlgF1), 45, 114, 150, 22, 1)
+	pMoveWindow.Call(uintptr(l4), 205, 116, 30, 20, 1)
+	pMoveWindow.Call(uintptr(hwndDlgF2), 240, 114, 184, 22, 1)
+	pMoveWindow.Call(uintptr(bOK), 254, 148, 80, 28, 1)
+	pMoveWindow.Call(uintptr(bCancel), 344, 148, 80, 28, 1)
+
+	setText(hwndDlgText, e.Text)
+	setText(hwndDlgNote, e.Note)
+	setText(hwndDlgF1, e.F1)
+	setText(hwndDlgF2, e.F2)
+	pEnableWindow.Call(uintptr(hwndMain), 0)
+	pShowWindow.Call(h, 5) // SW_SHOW
+	pSetFocus.Call(uintptr(hDlgText))
+	var m MSG
+	for hwndDlg != 0 {
+		ret, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		if r, _, _ := pIsDialogMessageW.Call(h, uintptr(unsafe.Pointer(&m))); r == 0 {
+			pTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
+	}
+	pEnableWindow.Call(uintptr(hwndMain), 1)
+	pSetForegroundWindow.Call(uintptr(hwndMain))
+	if !dlgOK {
+		return false
+	}
+	e.Text = nlSpace.Replace(strings.TrimSpace(dlgText))
+	e.Note = strings.TrimSpace(dlgNote)
+	e.F1 = nlSpace.Replace(strings.TrimSpace(dlgF1))
+	e.F2 = nlSpace.Replace(strings.TrimSpace(dlgF2))
+	return true
+}
+
+// 删除确认：自绘小弹窗（系统 MessageBox 在部分环境弹不出来）
+func runConfirm(text string) bool {
+	if hwndDlg != 0 {
+		return false
+	}
+	dlgOK, confirmOK, dlgMode = false, false, 1
+	var rc RECT
+	pGetWindowRect.Call(uintptr(hwndMain), uintptr(unsafe.Pointer(&rc)))
+	dw, dh := 360, 150
+	h, _, _ := pCreateWindowExW.Call(0,
+		uintptr(unsafe.Pointer(wstr("XiaoKeQuickDlg"))), uintptr(unsafe.Pointer(wstr("删除确认"))),
+		WS_CAPTION|WS_SYSMENU,
+		uintptr(int(rc.Left)+((int(rc.Right)-int(rc.Left))-dw)/2), uintptr(int(rc.Top)+((int(rc.Bottom)-int(rc.Top))-dh)/2),
+		uintptr(dw), uintptr(dh), uintptr(hwndMain), 0, hInst, 0)
+	if h == 0 {
+		return false
+	}
+	hwndDlg = syscall.Handle(h)
+	t := []rune(text)
+	if len(t) > 40 {
+		t = append(t[:40], '…')
+	}
+	l := mkLabel(hwndDlg, "确定删除条目："+string(t)+"？", 220)
+	bOK := mkBtn(hwndDlg, "删除", IDOK, false)
+	bCancel := mkBtn(hwndDlg, "取消", IDCANCEL, true) // 危险操作：默认焦点在取消
+	pMoveWindow.Call(uintptr(l), 14, 14, 330, 40, 1)
+	pMoveWindow.Call(uintptr(bOK), 174, 84, 80, 28, 1)
+	pMoveWindow.Call(uintptr(bCancel), 264, 84, 80, 28, 1)
+	pEnableWindow.Call(uintptr(hwndMain), 0)
+	pShowWindow.Call(h, 5)
+	pSetFocus.Call(uintptr(bCancel))
+	var m MSG
+	for hwndDlg != 0 {
+		ret, _, _ := pGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		if r, _, _ := pIsDialogMessageW.Call(h, uintptr(unsafe.Pointer(&m))); r == 0 {
+			pTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+			pDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+		}
+	}
+	pEnableWindow.Call(uintptr(hwndMain), 1)
+	pSetForegroundWindow.Call(uintptr(hwndMain))
+	return confirmOK
+}
+
+func mkControl(parent syscall.Handle, class, title string, id uintptr, style uintptr) syscall.Handle {
 	h, _, _ := pCreateWindowExW.Call(0,
 		uintptr(unsafe.Pointer(wstr(class))), uintptr(unsafe.Pointer(wstr(title))),
-		WS_CHILD|WS_VISIBLE|style, 0, 0, 10, 10, uintptr(hwndMain), id, hInst, 0)
-	pSendMessageW.Call(h, WM_SETFONT, uintptr(font), 1)
+		WS_CHILD|WS_VISIBLE|style, 0, 0, 10, 10, uintptr(parent), id, hInst, 0)
+	pSendMessageW.Call(h, WM_SETFONT, uintptr(uiFont), 1)
 	return syscall.Handle(h)
 }
 
-func mkBtn(hInst uintptr, font syscall.Handle, title string, id uintptr) syscall.Handle {
-	return mkControl("BUTTON", title, id, WS_TABSTOP, hInst, font)
+func mkBtn(parent syscall.Handle, title string, id uintptr, def bool) syscall.Handle {
+	st := uintptr(WS_TABSTOP)
+	if def {
+		st |= BS_DEFPUSHBUTTON
+	}
+	return mkControl(parent, "BUTTON", title, id, st)
 }
 
-func mkLabel(hInst uintptr, font syscall.Handle, title string, id uintptr) syscall.Handle {
-	return mkControl("STATIC", title, id, 0, hInst, font)
+func mkLabel(parent syscall.Handle, title string, id uintptr) syscall.Handle {
+	return mkControl(parent, "STATIC", title, id, 0)
 }
 
-func mkEdit(hInst uintptr, font syscall.Handle, id uintptr) syscall.Handle {
-	return mkControl("EDIT", "", id, WS_BORDER|WS_TABSTOP|0x0080, hInst, font)
+func mkEdit(parent syscall.Handle, id uintptr, ro bool) syscall.Handle {
+	st := uintptr(WS_BORDER | WS_TABSTOP | 0x0080)
+	if ro {
+		st |= ES_READONLY
+	}
+	return mkControl(parent, "EDIT", "", id, st)
 }
 
 func main() {
 	runtime.LockOSThread()
 	exe, _ := os.Executable()
 	dir := filepath.Dir(exe)
-	dataFile = filepath.Join(dir, "复制粘贴账号.txt")
+	dataFile = filepath.Join(dir, "复制粘贴账号.json")
+	legacyFile = filepath.Join(dir, "复制粘贴账号.txt")
 	settingsFile = filepath.Join(dir, "settings.json")
 	cfg := loadSettings()
 	dataStamp = fileStamp(dataFile)
 
-	hInst, _, _ := pGetModuleHandleW.Call(0)
+	hInst, _, _ = pGetModuleHandleW.Call(0)
 	cursor, _, _ := pLoadCursorW.Call(0, uintptr(IDC_ARROW))
 	bg, _, _ := pGetStockObject.Call(COLOR_WINDOW + 1)
 	font, _, _ := pGetStockObject.Call(DEFAULT_GUI_FONT)
+	uiFont = syscall.Handle(font)
 	className := wstr("XiaoKeQuickInputGo")
 
 	wc := WNDCLASSEXW{
@@ -982,6 +1145,18 @@ func main() {
 		LpszClassName: className,
 	}
 	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	dlgClassName := wstr("XiaoKeQuickDlg")
+	wcd := WNDCLASSEXW{
+		CbSize:        uint32(unsafe.Sizeof(WNDCLASSEXW{})),
+		LpfnWndProc:   syscall.NewCallback(dlgProc),
+		HInstance:     syscall.Handle(hInst),
+		HIcon:         wc.HIcon,
+		HCursor:       syscall.Handle(cursor),
+		HbrBackground: syscall.Handle(bg),
+		LpszClassName: dlgClassName,
+	}
+	pRegisterClassExW.Call(uintptr(unsafe.Pointer(&wcd)))
 
 	x, y, w, h := cfg.X, cfg.Y, cfg.W, cfg.H
 	wx, wy := uintptr(CW_USEDEFAULT), uintptr(CW_USEDEFAULT)
@@ -1002,60 +1177,35 @@ func main() {
 	hwndList = syscall.Handle(hList)
 	pSendMessageW.Call(hList, WM_SETFONT, uintptr(font), 1)
 
-	hwndPrev = mkBtn(hInst, syscall.Handle(font), "上一组", idPrev)
-	hwndNext = mkBtn(hInst, syscall.Handle(font), "下一组", idNext)
-	hwndCopy = mkBtn(hInst, syscall.Handle(font), "复制", idCopy)
+	hwndPrev = mkBtn(hwndMain, "上一组", idPrev, false)
+	hwndNext = mkBtn(hwndMain, "下一组", idNext, false)
+	hwndCopy = mkBtn(hwndMain, "复制", idCopy, false)
+	hwndAdd = mkBtn(hwndMain, "新增", idAdd, false)
+	hwndMod = mkBtn(hwndMain, "修改", idMod, false)
+	hwndDel = mkBtn(hwndMain, "删除", idDel, false)
 
-	hEdit, _, _ := pCreateWindowExW.Call(0x200,
-		uintptr(unsafe.Pointer(wstr("EDIT"))), 0,
-		WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_MULTILINE|ES_AUTOVSCROLL,
-		0, 0, 10, 10, hwnd, idEdit, hInst, 0)
-	hwndEdit = syscall.Handle(hEdit)
-	pSendMessageW.Call(hEdit, WM_SETFONT, uintptr(font), 1)
+	hwndStatus = mkLabel(hwndMain, "", 132)
+	hwndUpdate = mkBtn(hwndMain, "检查更新", idUpd, false)
 
-	hwndNoteLabel = mkLabel(hInst, syscall.Handle(font), "备注", 131)
-	hwndNote = mkEdit(hInst, syscall.Handle(font), idNote)
-	hwndStatus = mkLabel(hInst, syscall.Handle(font), "", 132)
-	hwndUpdate = mkBtn(hInst, syscall.Handle(font), "检查更新", idUpd)
-
-	hwndCfgLabel = mkLabel(hInst, syscall.Handle(font), "快捷键配置：", 130)
+	hwndCfgLabel = mkLabel(hwndMain, "快捷键配置：", 130)
 	for i, label := range [nOut]string{"F1输出", "F2输出"} {
-		hwndFLabel[i] = mkLabel(hInst, syscall.Handle(font), label, uintptr(140+i))
-		hwndF[i] = mkEdit(hInst, syscall.Handle(font), uintptr(idF1+i))
-		setText(hwndF[i], cfg.Out[i])
+		hwndFLabel[i] = mkLabel(hwndMain, label, uintptr(140+i))
+		hwndF[i] = mkEdit(hwndMain, uintptr(idF1+i), true) // 只读：显示当前条目的 F1/F2
 	}
-	hwndHint = mkLabel(hInst, syscall.Handle(font), "F3 复制选中条目正文 · F4 粘贴剪贴板（无需配置）", 133)
+	hwndHint = mkLabel(hwndMain, "F1/F2 输出当前条目对应的 F1/F2 内容（只读）", 133)
 
-	hwndShowLabel = mkLabel(hInst, syscall.Handle(font), "显示窗口", 150)
-	hwndShow = mkEdit(hInst, syscall.Handle(font), idShow)
+	hwndShowLabel = mkLabel(hwndMain, "显示窗口", 150)
+	hwndShow = mkEdit(hwndMain, idShow, false)
 	setText(hwndShow, cfg.Show)
 
-	hwndSpeedLabel = mkLabel(hInst, syscall.Handle(font), "模拟输出速度", 151)
-	hSpeed, _, _ := pCreateWindowExW.Call(0,
-		uintptr(unsafe.Pointer(wstr("COMBOBOX"))), 0,
-		WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,
-		0, 0, 10, 10, hwnd, idSpeed, hInst, 0)
-	hwndSpeed = syscall.Handle(hSpeed)
-	pSendMessageW.Call(hSpeed, WM_SETFONT, uintptr(font), 1)
-	speeds := []string{"5", "10", "20", "30", "40", "50"}
-	for _, s := range speeds {
-		pSendMessageW.Call(hSpeed, CB_ADDSTRING, 0, uintptr(unsafe.Pointer(wstr(s))))
-	}
-	for i, s := range speeds {
-		if s == strconv.Itoa(cfg.Speed) {
-			pSendMessageW.Call(hSpeed, CB_SETCURSEL, uintptr(i), 0)
-			break
-		}
-	}
+	hwndSpeedLabel = mkLabel(hwndMain, "模拟输出速度", 151)
+	hwndSpeed = mkEdit(hwndMain, idSpeed, false)
+	setText(hwndSpeed, strconv.Itoa(cfg.Speed))
 
-	hwndSepLabel = mkLabel(hInst, syscall.Handle(font), "分隔符", 152)
-	hwndSep = mkEdit(hInst, syscall.Handle(font), idSep)
-	setText(hwndSep, cfg.Sep)
-
-	loadEntries() // 控件建好后再读，才拿得到界面上的分隔符
+	loadEntries()
 	refreshList()
 	if len(entries) > 0 {
-		selectIndex(0)
+		selectIndex(cfg.Sel)
 	}
 	layout()
 	pSetTimer.Call(uintptr(hwndMain), TIMER_RELOAD, 400, 0)

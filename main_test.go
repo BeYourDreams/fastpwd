@@ -20,7 +20,7 @@ func TestParseHotkey(t *testing.T) {
 }
 
 func TestSettingsRoundTrip(t *testing.T) {
-	in := settings{X: 156, Y: 12, W: 640, H: 458, Show: "Ctrl+Alt+F2", Out: []string{"a", "b", "", ""}, Speed: 30, Sep: "|"}
+	in := settings{X: 156, Y: 12, W: 640, H: 458, Show: "Ctrl+Alt+F2", Speed: 30, Sel: 2}
 	b, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
@@ -29,18 +29,15 @@ func TestSettingsRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &out); err != nil || !reflect.DeepEqual(out, in) {
 		t.Fatalf("roundtrip %#v -> %s -> %#v (%v)", in, b, out, err)
 	}
-	// 老格式（只有坐标 + mod/vk + 6 个 f）：补齐默认值、丢掉多余的 f，不能让热键变空
+	// 老格式（带已废弃的 f 数组）：未知字段直接忽略，不能报错
 	const legacy = `{"x":234,"mod":3,"vk":80,"f":["a","b","c","d","copy","paste"]}`
 	var old settings
 	if err := json.Unmarshal([]byte(legacy), &old); err != nil {
 		t.Fatal(err)
 	}
 	old.normalize()
-	if old.Show != "Ctrl+Alt+P" || old.Speed != 10 || old.Sep != "----" || old.W < 560 {
+	if old.Show != "Ctrl+Alt+P" || old.Speed != 10 || old.W < 560 {
 		t.Fatalf("normalize 没兜底: %#v", old)
-	}
-	if len(old.Out) != nOut || old.Out[0] != "a" {
-		t.Fatalf("f 数组没归一到 %d 个: %#v", nOut, old.Out)
 	}
 }
 
@@ -53,15 +50,15 @@ func TestEntrySplit(t *testing.T) {
 		{"a--------b", "a----", "b"},
 	}
 	for _, c := range cases {
-		if got := splitEntry(c.raw, sep); got != (entry{c.text, c.note}) {
-			t.Errorf("splitEntry(%q) = %#v, want %#v", c.raw, got, entry{c.text, c.note})
+		if got := splitEntry(c.raw, sep); got != (entry{Text: c.text, Note: c.note}) {
+			t.Errorf("splitEntry(%q) = %#v, want %#v", c.raw, got, entry{Text: c.text, Note: c.note})
 		}
 	}
-	if got := splitEntry("user----pass----备注", sep).raw(sep); got != "user----pass----备注" {
+	if got := splitEntry("user----pass----备注", sep).raw(); got != "user----pass----备注" {
 		t.Errorf("raw 还原失败: %q", got)
 	}
-	e := entry{text: "abc"}
-	if got := e.raw(sep); got != "abc" {
+	e := entry{Text: "abc"}
+	if got := e.raw(); got != "abc" {
 		t.Errorf("无备注不该加分隔符: %q", got)
 	}
 }

@@ -1,24 +1,34 @@
-﻿# 把 icon.webp 变成 exe 图标：Edge 无头解码 webp -> PNG，自建 ICO，UpdateResource 注入 exe。
+﻿# 把图标源图变成 exe 图标：生成多尺寸 ICO，并用 UpdateResource 注入 exe。
 # 用法：powershell -ExecutionPolicy Bypass -File mkicon.ps1   （在 go build 之后跑）
 $ErrorActionPreference = "Stop"
 $dir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe  = Join-Path $dir "快速密码输入.exe"
+$pngSrc = Join-Path $dir "ico.ico"
 $webp = Join-Path $dir "icon.webp"
 $png  = Join-Path $dir "_icon512.png"
 $ico  = Join-Path $dir "app.ico"
 
-# 1) webp -> 512x512 透明底 PNG（只有浏览器认 webp，本机没有 WIC 解码器）
-if (-not (Test-Path $png) -or (Get-Item $webp).LastWriteTime -gt (Get-Item $png).LastWriteTime) {
-  $html = Join-Path $dir "_icon.html"
-  Set-Content -Path $html -Value '<!doctype html><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:transparent}img{width:512px;height:512px;object-fit:contain;display:block}</style><img src="icon.webp">' -Encoding Ascii
-  $edge = @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "C:\Program Files\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-  if (-not $edge) { throw "找不到 msedge.exe，无法解码 icon.webp" }
-  $url = "file:///" + ($html -replace "\\", "/")
-  Start-Process -FilePath $edge -ArgumentList @("--headless=new","--no-sandbox","--disable-gpu","--hide-scrollbars","--force-device-scale-factor=1","--default-background-color=00000000","--window-size=512,512","--virtual-time-budget=2000","--user-data-dir=$dir\_edgeshot","--screenshot=$png",$url) -Wait
-  Remove-Item $html -Force
-  Start-Sleep -Milliseconds 300
+# 1) 准备 512x512 PNG 源图
+$src = $null
+if (Test-Path $pngSrc) {
+  # ico.ico 在本项目里是 PNG 源图（文件名沿用历史）
+  $src = $pngSrc
+} elseif (Test-Path $webp) {
+  if (-not (Test-Path $png) -or (Get-Item $webp).LastWriteTime -gt (Get-Item $png).LastWriteTime) {
+    $html = Join-Path $dir "_icon.html"
+    Set-Content -Path $html -Value '<!doctype html><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:transparent}img{width:512px;height:512px;object-fit:contain;display:block}</style><img src="icon.webp">' -Encoding Ascii
+    $edge = @("C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", "C:\Program Files\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $edge) { throw "找不到 msedge.exe，无法解码 icon.webp" }
+    $url = "file:///" + ($html -replace "\", "/")
+    Start-Process -FilePath $edge -ArgumentList @("--headless=new","--no-sandbox","--disable-gpu","--hide-scrollbars","--force-device-scale-factor=1","--default-background-color=00000000","--window-size=512,512","--virtual-time-budget=2000","--user-data-dir=$dir\_edgeshot","--screenshot=$png",$url) -Wait
+    Remove-Item $html -Force
+    Start-Sleep -Milliseconds 300
+  }
+  $src = $png
+} else {
+  throw "找不到图标源文件（ico.ico / icon.webp）"
 }
-if (-not (Test-Path $png)) { throw "webp 转 PNG 失败" }
+if (-not (Test-Path $src)) { throw "图标源图不存在: $src" }
 
 # 2) PNG -> ICO（按 alpha 裁边后居中缩放；<=48 用 32bpp DIB，256 用 PNG）
 Add-Type -AssemblyName System.Drawing
@@ -40,7 +50,7 @@ public static class Ic {
     int x0 = b.Width, y0 = b.Height, x1 = -1, y1 = -1;
     for (int y = 0; y < b.Height; y++)
       for (int x = 0; x < b.Width; x++)
-if ((px[y * d.Stride / 4 + x] & unchecked((int)0xFF000000)) != 0) {
+        if ((px[y * d.Stride / 4 + x] & unchecked((int)0xFF000000)) != 0) {
           if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
         }
     if (x1 < 0) return full;
@@ -88,24 +98,25 @@ if ((px[y * d.Stride / 4 + x] & unchecked((int)0xFF000000)) != 0) {
       var cut = Bounds(src);
       var imgs = new List<byte[]>();
       var es = new List<IconDirEntry>();
-      int off = 6 + 16 * sizes.Length, id = 1;
+      int off = 6 + 16 * sizes.Length;
       foreach (int s in sizes) {
         using (var bmp = Scale(src, cut, s)) {
           byte[] data = s > 128 ? Png(bmp) : Dib(bmp);
           imgs.Add(data);
-          es.Add(new IconDirEntry { w = (byte)(s >= 256 ? 0 : s), h = (byte)(s >= 256 ? 0 : s), c = 0, r = 0, p = 1, bpp = (short)32, size = (uint)data.Length, id = (ushort)id++ });
+          es.Add(new IconDirEntry { w = (byte)(s >= 256 ? 0 : s), h = (byte)(s >= 256 ? 0 : s), c = 0, r = 0, p = 1, bpp = 32, size = (uint)data.Length, ofs = (uint)off });
+          off += data.Length;
         }
       }
       var ms = new MemoryStream();
       var bw = new BinaryWriter(ms);
       bw.Write((short)0); bw.Write((short)1); bw.Write((short)sizes.Length);
-      foreach (var e in es) { bw.Write(e.w); bw.Write(e.h); bw.Write(e.c); bw.Write(e.r); bw.Write(e.p); bw.Write(e.bpp); bw.Write(e.size); bw.Write(e.id); }
+      foreach (var e in es) { bw.Write(e.w); bw.Write(e.h); bw.Write(e.c); bw.Write(e.r); bw.Write(e.p); bw.Write(e.bpp); bw.Write(e.size); bw.Write(e.ofs); }
       foreach (var d in imgs) bw.Write(d);
       return ms.ToArray();
     }
   }
 
-[StructLayout(LayoutKind.Sequential)] public struct IconDirEntry { public byte w, h, c, r; public ushort p; public short bpp; public uint size; public ushort id; }
+  [StructLayout(LayoutKind.Sequential)] public struct IconDirEntry { public byte w, h, c, r; public ushort p, bpp; public uint size, ofs; }
 
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern IntPtr BeginUpdateResource(string path, bool deleteExisting);
@@ -123,21 +134,23 @@ if ((px[y * d.Stride / 4 + x] & unchecked((int)0xFF000000)) != 0) {
     for (int i = 0; i < count; i++) {
       var e = new IconDirEntry();
       e.w = br.ReadByte(); e.h = br.ReadByte(); e.c = br.ReadByte(); e.r = br.ReadByte();
-      e.p = br.ReadUInt16(); e.bpp = br.ReadInt16(); e.size = br.ReadUInt32(); e.id = br.ReadUInt16();
+      e.p = br.ReadUInt16(); e.bpp = br.ReadUInt16(); e.size = br.ReadUInt32(); e.ofs = br.ReadUInt32();
       entries.Add(e);
     }
+    // RT_GROUP_ICON uses GRPICONDIRENTRY (id ushort) instead of ICO offset (uint).
     var grp = new MemoryStream(); var gw = new BinaryWriter(grp);
     gw.Write((short)0); gw.Write((short)1); gw.Write((short)count);
-    foreach (var e in entries) { gw.Write(e.w); gw.Write(e.h); gw.Write(e.c); gw.Write(e.r); gw.Write(e.p); gw.Write(e.bpp); gw.Write(e.size); gw.Write(e.id); }
+    for (int i = 0; i < count; i++) {
+      var e = entries[i];
+      gw.Write(e.w); gw.Write(e.h); gw.Write(e.c); gw.Write(e.r); gw.Write(e.p); gw.Write(e.bpp); gw.Write(e.size); gw.Write((ushort)(i + 1));
+    }
 
     IntPtr h = BeginUpdateResource(exePath, false);
     if (h == IntPtr.Zero) { Console.WriteLine("BeginUpdateResource 失败 " + Marshal.GetLastWin32Error()); return false; }
 
-    long pos = 6 + 16L * count;
     for (int i = 0; i < count; i++) {
       byte[] data = new byte[entries[i].size];
-      Array.Copy(ico, pos, data, 0, data.Length);
-      pos += data.Length;
+      Array.Copy(ico, (int)entries[i].ofs, data, 0, data.Length);
       if (!UpdateResource(h, (IntPtr)3, (IntPtr)(i + 1), 0, data, data.Length)) {
         Console.WriteLine("UpdateResource RT_ICON 失败 " + Marshal.GetLastWin32Error()); return false;
       }
@@ -151,9 +164,9 @@ if ((px[y * d.Stride / 4 + x] & unchecked((int)0xFF000000)) != 0) {
   }
 }
 "@
-$bytes = [Ic]::Build($png, @(16, 32, 48, 256))
+$bytes = [Ic]::Build($src, @(16, 32, 48, 256))
 [IO.File]::WriteAllBytes($ico, $bytes)
-"ico=$($ico) bytes=$($bytes.Length)"
+"ico=$($ico) bytes=$($bytes.Length) src=$src"
 if ([Ic]::Inject($exe, $bytes)) { "injected -> $exe" } else { throw "注入失败" }
 $probe = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
 "extracted=$($probe.Width)x$($probe.Height)"

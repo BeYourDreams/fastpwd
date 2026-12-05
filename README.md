@@ -7,7 +7,7 @@
 - `快速密码输入.exe` — 主程序
 - `复制粘贴账号.json` — 账号条目（JSON 数组），每条字段：`text` 正文、`note` 备注、`f1`、`f2`
 - `settings.json` — 窗口位置 + 热键 + 速度 + 上次选中的条目
-- `icon.webp` / `mkicon.ps1` — 图标源文件和注入脚本
+- `ico.ico` / `mkicon.ps1` — 图标源图（PNG）和注入脚本；`app.ico` 为生成的多尺寸图标
 
 旧版每行一条的 `复制粘贴账号.txt` 首次启动会自动迁移成 json，旧 txt 原样保留。
 
@@ -54,7 +54,7 @@
 go build -ldflags="-H windowsgui -X main.version=v1.0.0" -o 快速密码输入.exe .
 powershell -ExecutionPolicy Bypass -File mkicon.ps1   # 可选：注入 exe 图标
 ```
-`-H windowsgui` 必须保留，否则启动带 cmd 黑框。图标是构建后注入的（Go 无资源编译器），重新 build 后需要再跑一次 `mkicon.ps1`；它从 `icon.webp` 生成 `app.ico`（缓存 `_icon512.png`），用 Edge 无头模式解码 webp，再用 `UpdateResource` 写进 exe。
+`-H windowsgui` 必须保留，否则启动带 cmd 黑框。图标是构建后注入的（Go 无资源编译器），重新 build 后需要再跑一次 `mkicon.ps1`；它从 `ico.ico`（PNG 源图）生成 `app.ico`，再用 `UpdateResource` 写进 exe。
 
 ## 自检
 ```
